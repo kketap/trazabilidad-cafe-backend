@@ -1134,6 +1134,7 @@ export interface FilaCosechaPreview {
     fecha: string;
     tipoCosecha: string;
     trabajadorDni: string;
+    trabajadorCodigoInterno?: string;
     trabajadorNombre: string | null;
     trabajadorExiste: boolean;
     kilosRecolectados: number;
@@ -1163,10 +1164,47 @@ export interface FilaConfirmacionInput {
     fecha: string;
     tipoCosecha?: string;
     trabajadorDni: string;
+    trabajadorCodigoInterno?: string;
     kilosRecolectados: number;
     codigosLotes: string[] | string;
     totalHectareas?: number;
     varietal?: string | null;
+}
+
+function normalizarCodigoFisico(codigo: string) {
+    const partes = /^(FSC|FSS|FDS)[\s-]*0*(\d+)$/i.exec(codigo);
+    return partes ? partes[1].toUpperCase() + "-" + Number(partes[2]) : null;
+}
+
+async function referenciasCarga(dnis: Set<string>, internos: Set<string>, codigosLotes: Set<string>) {
+    const [trabajadores, fisicos, legados] = await Promise.all([
+        prisma.trabajador.findMany({
+            where: { OR: [{ dni: { in: [...dnis] } }, { codigoInterno: { in: [...internos] } }] },
+            select: { id: true, dni: true, codigoInterno: true, nombres: true, apellidos: true },
+        }),
+        prisma.loteFisico.findMany({
+            where: { codigo: { in: [...new Set([...codigosLotes].map((codigo) => normalizarCodigoFisico(codigo) ?? codigo))] } },
+            select: { id: true, codigo: true },
+        }),
+        prisma.lote.findMany({
+            where: { codigo: { in: [...codigosLotes].filter((codigo) => !normalizarCodigoFisico(codigo)) } },
+            select: { id: true, codigo: true, nombre: true },
+        }),
+    ]);
+    const porDni = new Map(trabajadores.map((t) => [t.dni, t]));
+    const porCodigo = new Map(trabajadores.map((t) => [t.codigoInterno, t]));
+    const fisicosPorCodigo = new Map(fisicos.map((lote) => [lote.codigo, lote]));
+    const legadosPorCodigo = new Map(legados.map((lote) => [lote.codigo, lote]));
+    return {
+        trabajador: (dni: string, codigo?: string) => codigo ? porCodigo.get(codigo) : porDni.get(dni),
+        lote(codigo: string) {
+            const normalizado = normalizarCodigoFisico(codigo);
+            const fisico = fisicosPorCodigo.get(normalizado ?? codigo);
+            if (fisico) return { ...fisico, nombre: null, fisico: true };
+            const legado = normalizado ? undefined : legadosPorCodigo.get(codigo);
+            return legado ? { ...legado, fisico: false } : undefined;
+        },
+    };
 }
 
 export async function previewCargaMasivaCosechas(
@@ -1197,7 +1235,7 @@ export async function previewCargaMasivaCosechas(
     for (let columna = rango.s.c; columna <= rango.e.c; columna++) {
         const encabezado = worksheet[XLSX.utils.encode_cell({ r: rango.s.r, c: columna })]?.v;
         const clave = String(encabezado ?? "").trim().toUpperCase();
-        if (clave === "CODIGOS_LOTES" || clave === "IDENTIFICADOR_TRABAJADOR") {
+        if (["CODIGOS_LOTES", "IDENTIFICADOR_TRABAJADOR", "CODIGO_INTERNO"].includes(clave)) {
             columnasIdentificador.set(clave, columna);
         }
     }
@@ -1216,7 +1254,7 @@ export async function previewCargaMasivaCosechas(
                     Number(texto) === value ? texto : value;
             }
             return {
-                filaNumero: index + 2,
+                filaNumero: (row.__rowNum__ ?? rango.s.r + index + 1) + 1,
                 data: normalizedRow,
             };
         })
@@ -1233,7 +1271,6 @@ export async function previewCargaMasivaCosechas(
     const columnasRequeridas = [
         "FECHA_COSECHA",
         "TIPO_COSECHA",
-        "IDENTIFICADOR_TRABAJADOR",
         "KILOS_RECOLECTADOS",
         "CODIGOS_LOTES",
         "TOTAL_HECTAREAS",
@@ -1244,6 +1281,10 @@ export async function previewCargaMasivaCosechas(
     const columnasFaltantes = columnasRequeridas.filter(
         (col) => !primeraFilaKeys.includes(col)
     );
+
+    if (!columnasIdentificador.has("CODIGO_INTERNO") && !columnasIdentificador.has("IDENTIFICADOR_TRABAJADOR")) {
+        columnasFaltantes.push("CODIGO_INTERNO o IDENTIFICADOR_TRABAJADOR (DNI)");
+    }
 
     if (columnasFaltantes.length > 0) {
         throw new Error(
@@ -1257,6 +1298,7 @@ export async function previewCargaMasivaCosechas(
         fechaKey: string;
         tipoCosecha: string;
         trabajadorDni: string;
+        trabajadorCodigoInterno?: string;
         kilosRecolectados: number;
         codigosLotes: string[];
         totalHectareas: number;
@@ -1265,6 +1307,7 @@ export async function previewCargaMasivaCosechas(
     }[] = [];
 
     const uniqueDnis = new Set<string>();
+    const codigosInternos = new Set<string>();
     const uniqueCodigosLotes = new Set<string>();
 
     for (const { filaNumero, data } of rows) {
@@ -1285,11 +1328,10 @@ export async function previewCargaMasivaCosechas(
 
         const dniRaw = data["IDENTIFICADOR_TRABAJADOR"];
         const trabajadorDni = dniRaw !== null && dniRaw !== undefined ? String(dniRaw).trim() : "";
-        if (!trabajadorDni) {
-            errores.push("El campo IDENTIFICADOR_TRABAJADOR es obligatorio.");
-        } else {
-            uniqueDnis.add(trabajadorDni);
-        }
+        const trabajadorCodigoInterno = String(data["CODIGO_INTERNO"] ?? "").trim();
+        if (trabajadorCodigoInterno) codigosInternos.add(trabajadorCodigoInterno);
+        else if (trabajadorDni) uniqueDnis.add(trabajadorDni);
+        else errores.push("Ingresa el código interno o el DNI del trabajador.");
 
         let kilos = 0;
         try {
@@ -1333,6 +1375,7 @@ export async function previewCargaMasivaCosechas(
             fechaKey,
             tipoCosecha,
             trabajadorDni,
+            trabajadorCodigoInterno,
             kilosRecolectados: kilos,
             codigosLotes,
             totalHectareas,
@@ -1341,39 +1384,7 @@ export async function previewCargaMasivaCosechas(
         });
     }
 
-    const trabajadoresDb = await prisma.trabajador.findMany({
-        where: {
-            dni: { in: Array.from(uniqueDnis) },
-        },
-        select: {
-            id: true,
-            dni: true,
-            nombres: true,
-            apellidos: true,
-        },
-    });
-
-    const lotesDb = await prisma.lote.findMany({
-        where: {
-            codigo: { in: Array.from(uniqueCodigosLotes) },
-        },
-        select: {
-            id: true,
-            codigo: true,
-            nombre: true,
-        },
-    });
-
-    const trabajadorMap = new Map<string, { id: number; nombreCompleto: string }>();
-    for (const t of trabajadoresDb) {
-        const nombreCompleto = `${t.nombres}${t.apellidos ? ` ${t.apellidos}` : ""}`;
-        if (t.dni) trabajadorMap.set(t.dni.trim(), { id: t.id, nombreCompleto });
-    }
-
-    const loteMap = new Map<string, { id: number; nombre: string | null }>();
-    for (const l of lotesDb) {
-        loteMap.set(l.codigo.trim(), { id: l.id, nombre: l.nombre });
-    }
+    const referencias = await referenciasCarga(uniqueDnis, codigosInternos, uniqueCodigosLotes);
 
     const gruposUnicos = new Set<string>();
     let totalKilos = 0;
@@ -1382,18 +1393,20 @@ export async function previewCargaMasivaCosechas(
 
     const filasPreview: FilaCosechaPreview[] = preParsedRows.map((row) => {
         const errores = [...row.errores];
-        const trabajadorInfo = trabajadorMap.get(row.trabajadorDni);
+        const trabajadorInfo = referencias.trabajador(row.trabajadorDni, row.trabajadorCodigoInterno);
         const trabajadorExiste = Boolean(trabajadorInfo);
 
-        if (row.trabajadorDni && !trabajadorExiste) {
-            errores.push(`DNI ${row.trabajadorDni} no está registrado en el sistema.`);
+        if (!trabajadorExiste && (row.trabajadorCodigoInterno || row.trabajadorDni)) {
+            errores.push(row.trabajadorCodigoInterno
+                ? `El código interno ${row.trabajadorCodigoInterno} no está registrado en Trabajadores.`
+                : `El DNI ${row.trabajadorDni} no está registrado en Trabajadores.`);
         }
 
         const lotesValidos = row.codigosLotes.map((cod) => {
-            const loteInfo = loteMap.get(cod);
+            const loteInfo = referencias.lote(cod);
             const existe = Boolean(loteInfo);
             if (!existe) {
-                errores.push(`Lote '${cod}' no está registrado en el sistema.`);
+                errores.push(`${normalizarCodigoFisico(cod) ? "Lote físico" : "Lote"} '${cod}' no está registrado.`);
             }
             return {
                 codigo: cod,
@@ -1417,7 +1430,10 @@ export async function previewCargaMasivaCosechas(
             fecha: row.fechaKey || new Date().toISOString().split("T")[0],
             tipoCosecha: row.tipoCosecha,
             trabajadorDni: row.trabajadorDni,
-            trabajadorNombre: trabajadorInfo?.nombreCompleto || null,
+            trabajadorCodigoInterno: row.trabajadorCodigoInterno || undefined,
+            trabajadorNombre: trabajadorInfo
+                ? [trabajadorInfo.nombres, trabajadorInfo.apellidos].filter(Boolean).join(" ")
+                : null,
             trabajadorExiste,
             kilosRecolectados: row.kilosRecolectados,
             codigosLotes: row.codigosLotes,
@@ -1449,6 +1465,7 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
     }
 
     const uniqueDnis = new Set<string>();
+    const codigosInternos = new Set<string>();
     const uniqueCodigosLotes = new Set<string>();
 
     const filasValidadas: {
@@ -1456,6 +1473,7 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
         fechaKey: string;
         tipoCosecha: string;
         trabajadorDni: string;
+        trabajadorCodigoInterno?: string;
         kilosRecolectados: number;
         codigosLotes: string[];
         totalHectareas: number;
@@ -1470,10 +1488,10 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
         const tipoCosecha = normalizeTipoCosecha(fila.tipoCosecha);
 
         const dni = String(fila.trabajadorDni || "").trim();
-        if (!dni) {
-            throw new Error(`Fila ${numFila}: IDENTIFICADOR_TRABAJADOR es obligatorio.`);
-        }
-        uniqueDnis.add(dni);
+        const trabajadorCodigoInterno = String(fila.trabajadorCodigoInterno ?? "").trim();
+        if (trabajadorCodigoInterno) codigosInternos.add(trabajadorCodigoInterno);
+        else if (dni) uniqueDnis.add(dni);
+        else throw new Error(`Fila ${numFila}: ingresa el código interno o el DNI del trabajador.`);
 
         const kilos = Number(fila.kilosRecolectados);
         if (isNaN(kilos) || kilos <= 0) {
@@ -1504,6 +1522,7 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
             fechaKey,
             tipoCosecha,
             trabajadorDni: dni,
+            trabajadorCodigoInterno,
             kilosRecolectados: kilos,
             codigosLotes,
             totalHectareas,
@@ -1511,64 +1530,7 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
         });
     }
 
-    const trabajadoresDb = await prisma.trabajador.findMany({
-        where: {
-            dni: { in: Array.from(uniqueDnis) },
-        },
-        select: {
-            id: true,
-            dni: true,
-        },
-    });
-
-    const lotesDb = await prisma.lote.findMany({
-        where: {
-            codigo: { in: Array.from(uniqueCodigosLotes) },
-        },
-        select: {
-            id: true,
-            codigo: true,
-        },
-    });
-
-    const trabajadorMap = new Map<string, number>();
-    for (const t of trabajadoresDb) {
-        if (t.dni) trabajadorMap.set(t.dni.trim(), t.id);
-    }
-
-    const loteMap = new Map<string, number>();
-    for (const l of lotesDb) {
-        loteMap.set(l.codigo.trim(), l.id);
-    }
-
-    const dnisFaltantes: string[] = [];
-    for (const dni of uniqueDnis) {
-        if (!trabajadorMap.has(dni)) {
-            dnisFaltantes.push(dni);
-        }
-    }
-
-    const codigosLotesFaltantes: string[] = [];
-    for (const codigo of uniqueCodigosLotes) {
-        if (!loteMap.has(codigo)) {
-            codigosLotesFaltantes.push(codigo);
-        }
-    }
-
-    if (dnisFaltantes.length > 0 || codigosLotesFaltantes.length > 0) {
-        const errorDetails: string[] = [];
-        if (dnisFaltantes.length > 0) {
-            errorDetails.push(
-                `Los siguientes DNI de trabajadores no existen en la base de datos: [${dnisFaltantes.join(", ")}]`
-            );
-        }
-        if (codigosLotesFaltantes.length > 0) {
-            errorDetails.push(
-                `Los siguientes códigos de lote no existen en la base de datos: [${codigosLotesFaltantes.join(", ")}]`
-            );
-        }
-        throw new Error(`Carga masiva abortada: ${errorDetails.join(". ")}`);
-    }
+    const referencias = await referenciasCarga(uniqueDnis, codigosInternos, uniqueCodigosLotes);
 
     interface GrupoCosecha {
         fecha: Date;
@@ -1578,6 +1540,7 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
             trabajadorId: number;
             kilosRecolectados: number;
             loteIds: number[];
+            loteFisicoIds: number[];
             codigosLotes: string[];
             totalHectareas: number;
             varietal: string | null;
@@ -1587,8 +1550,20 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
     const grupos = new Map<string, GrupoCosecha>();
 
     for (const fila of filasValidadas) {
-        const trabajadorId = trabajadorMap.get(fila.trabajadorDni)!;
-        const loteIds = fila.codigosLotes.map((codigo) => loteMap.get(codigo)!);
+        const trabajador = referencias.trabajador(fila.trabajadorDni, fila.trabajadorCodigoInterno);
+        if (!trabajador) {
+            const identificador = fila.trabajadorCodigoInterno
+                ? `código interno ${fila.trabajadorCodigoInterno}`
+                : `DNI ${fila.trabajadorDni}`;
+            throw new Error(`No se encontró el trabajador con ${identificador}.`);
+        }
+        const loteIds: number[] = [];
+        const loteFisicoIds: number[] = [];
+        for (const codigo of fila.codigosLotes) {
+            const lote = referencias.lote(codigo);
+            if (!lote) throw new Error(`No se encontró el ${normalizarCodigoFisico(codigo) ? "lote físico" : "lote"} ${codigo}.`);
+            (lote.fisico ? loteFisicoIds : loteIds).push(lote.id);
+        }
 
         const groupKey = `${fila.fechaKey}__${fila.tipoCosecha}`;
 
@@ -1604,9 +1579,10 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
         }
 
         grupo.filas.push({
-            trabajadorId,
+            trabajadorId: trabajador.id,
             kilosRecolectados: fila.kilosRecolectados,
             loteIds,
+            loteFisicoIds,
             codigosLotes: fila.codigosLotes,
             totalHectareas: fila.totalHectareas,
             varietal: fila.varietal,
@@ -1675,6 +1651,14 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
                 });
             }
 
+            const loteFisicoIds = [...new Set(grupo.filas.flatMap((fila) => fila.loteFisicoIds))];
+            if (loteFisicoIds.length > 0) {
+                await tx.cosechaLoteFisico.createMany({
+                    data: loteFisicoIds.map((loteFisicoId) => ({ cosechaId: nuevaCosecha.id, loteFisicoId })),
+                    skipDuplicates: true,
+                });
+            }
+
             return tx.cosecha.findUnique({
                 where: { id: nuevaCosecha.id },
                 include: {
@@ -1683,11 +1667,8 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
                             Trabajador: true,
                         },
                     },
-                    cosechaLotes: {
-                        include: {
-                            lote: true,
-                        },
-                    },
+                    cosechaLotes: cosechaIncludeDefault.cosechaLotes,
+                    lotesFisicos: cosechaIncludeDefault.lotesFisicos,
                 },
             });
         });
