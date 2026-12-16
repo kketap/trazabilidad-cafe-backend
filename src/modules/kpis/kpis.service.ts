@@ -1,4 +1,6 @@
 // src/modules/kpis/kpis.service.ts
+import { listarEmpaques } from "../empaque/empaque.service";
+import { listarOrdenesTrilla } from "../trilla/trilla.service";
 import { prisma } from "../../config/prisma";
 
 export type KpiCosechaItem = {
@@ -20,8 +22,8 @@ export async function obtenerKpisCosechas(): Promise<KpiCosechaItem[]> {
 
     for (const cosecha of cosechas) {
         const fecha = new Date(cosecha.fecha);
-        const anio = fecha.getFullYear();
-        const mes = fecha.getMonth();
+        const anio = fecha.getUTCFullYear();
+        const mes = fecha.getUTCMonth();
         const clave = `${anio}-${mes}`;
 
         const actual = totalesPorMes.get(clave) ?? 0;
@@ -30,8 +32,8 @@ export async function obtenerKpisCosechas(): Promise<KpiCosechaItem[]> {
 
     return cosechas.map((cosecha) => {
         const fecha = new Date(cosecha.fecha);
-        const anio = fecha.getFullYear();
-        const mes = fecha.getMonth();
+        const anio = fecha.getUTCFullYear();
+        const mes = fecha.getUTCMonth();
         const clave = `${anio}-${mes}`;
         const kilosTotalesMes = totalesPorMes.get(clave) ?? 0;
 
@@ -48,201 +50,130 @@ export async function obtenerKpisCosechas(): Promise<KpiCosechaItem[]> {
             kilosDia: cosecha.kilosCosechados,
             kilosTotalesMes,
             porcentaje,
-            mes: fecha.toLocaleString("es-CL", { month: "long" }),
+            mes: fecha.toLocaleString("es-CL", { month: "long", timeZone: "UTC" }),
             anio,
         };
     });
 }
 
+function agrupar<T>(filas: T[], clave: (fila: T) => string) {
+    const grupos = new Map<string, T[]>();
+    for (const fila of filas) {
+        const nombre = clave(fila);
+        const registros = grupos.get(nombre) ?? [];
+        registros.push(fila);
+        grupos.set(nombre, registros);
+    }
+    return Array.from(grupos);
+}
+
+function sumar<T>(filas: T[], peso: (fila: T) => number) {
+    return Number(filas.reduce((total, fila) => total + peso(fila), 0).toFixed(2));
+}
+
+function duracion(inicio: Date | null, fin: Date | null) {
+    return inicio && fin && fin >= inicio ? Math.floor((fin.getTime() - inicio.getTime()) / 60000) : null;
+}
+
+function promedio(valores: (number | null)[]) {
+    const medidos = valores.filter((v): v is number => v != null);
+    return medidos.length ? Math.round(sumar(medidos, v => v) / medidos.length) : null;
+}
+
+function codigos(aportes: { lote: { codigo: string } }[], principal: { codigo: string } | null) {
+    return aportes.length ? aportes.map(a => a.lote.codigo).join(", ") : principal?.codigo ?? null;
+}
+
 export async function obtenerKpisTrazabilidad() {
-    const [procesos, secados, empaques, ordenesTrilla, ventas] = await Promise.all([
+    const [procesos, secados, empaques, ordenes, ventas] = await Promise.all([
         prisma.procesoTrazabilidad.findMany({
             orderBy: { fecha: "desc" },
-            include: { Lote: true },
+            include: { Lote: true, procesoLotes: { include: { lote: true } } },
         }),
         prisma.secado.findMany({
             orderBy: { fechaInicio: "desc" },
-            include: { lote: true },
+            include: { lote: true, secadoLotes: { include: { lote: true } } },
         }),
-        prisma.empaque.findMany({ orderBy: { fechaInicio: "desc" } }),
-        prisma.ordenTrilla.findMany({
-            orderBy: { fechaDespacho: "desc" },
-            include: { lotes: true },
-        }),
-        prisma.venta.findMany({ orderBy: { fechaVenta: "desc" } }),
+        listarEmpaques(),
+        listarOrdenesTrilla(),
+        prisma.venta.findMany({ select: { kilosVendidos: true, precioVentaKilo: true } }),
     ]);
 
-    // 1. Resumen General (KPI Cards)
-    const totalIngresadoProcesos = procesos.reduce((acc, p) => acc + p.kilosIngresados, 0);
-    const totalDuracionHorasProcesos = procesos.reduce((acc, p) => acc + p.duracionHoras, 0);
-    const duracionPromedioHoras = procesos.length > 0 ? totalDuracionHorasProcesos / procesos.length : 0;
-
-    const totalIngresadoSecado = secados.reduce((acc, s) => acc + s.kilosIngresados, 0);
-    const totalResultanteSecado = secados.reduce((acc, s) => acc + (s.kilosResultantes ?? 0), 0);
-    const totalMermaSecado = secados.reduce((acc, s) => acc + (s.merma ?? 0), 0);
-    const porcMermaSecadoPromedio = totalIngresadoSecado > 0 ? (totalMermaSecado / totalIngresadoSecado) * 100 : 0;
-
-    const totalKilosEnviadosTrilla = ordenesTrilla.reduce((acc, t) => acc + t.kilosEnviados, 0);
-    const totalKilosNetosTrilla = ordenesTrilla.reduce((acc, t) => acc + (t.kilosNetos || 0), 0);
-
-    const totalKilosVendidos = ventas.reduce((acc, v) => acc + v.kilosVendidos, 0);
-    const totalIngresosVentas = ventas.reduce((acc, v) => acc + (v.kilosVendidos * v.precioVentaKilo), 0);
-
-    // 2. Desglose por Tipo de Proceso Húmedo
-    const porTipoProcesoMap = new Map<
-        string,
-        {
-            tipo: string;
-            kilos: number;
-            duracionHoras: number;
-            cantidad: number;
-            detalles: {
-                id: number;
-                codigo: string;
-                fecha: string;
-                etapa: string | null;
-                duracionHoras: number;
-                kilosIngresados: number;
-                loteCodigo: string | null;
-            }[];
-        }
-    >();
-
-    for (const p of procesos) {
-        const tipo = p.tipoProceso || p.etapa || "Proceso General";
-        const cur = porTipoProcesoMap.get(tipo) || { tipo, kilos: 0, duracionHoras: 0, cantidad: 0, detalles: [] };
-        cur.kilos += p.kilosIngresados;
-        cur.duracionHoras += p.duracionHoras;
-        cur.cantidad += 1;
-        cur.detalles.push({
-            id: p.id,
-            codigo: p.codigo,
-            fecha: p.fecha.toISOString(),
-            etapa: p.etapa ?? null,
-            duracionHoras: p.duracionHoras,
-            kilosIngresados: p.kilosIngresados,
-            loteCodigo: p.Lote?.codigo ?? null,
-        });
-        porTipoProcesoMap.set(tipo, cur);
-    }
-    const porTipoProceso = Array.from(porTipoProcesoMap.values()).map((item) => ({
-        ...item,
-        duracionPromedio: item.cantidad > 0 ? Number((item.duracionHoras / item.cantidad).toFixed(1)) : 0,
+    const humedos = procesos.map(p => {
+        const antiguo = p.codigo.startsWith("PRO-LEGACY-");
+        return {
+            id: p.id, codigo: p.codigo, fecha: p.fecha.toISOString().slice(0, 10),
+            etapa: p.tipoProceso || p.etapa || "Proceso húmedo",
+            oxidacion: duracion(p.inicioOxidacion, p.finOxidacion),
+            fermentacion: duracion(p.inicioFermentacion ?? (antiguo ? null : p.fechaInicio),
+                p.finFermentacion ?? (antiguo ? null : p.fechaFin))
+                ?? (p.duracionHoras > 0 ? Math.round(p.duracionHoras * 60) : null),
+            kilosIngresados: p.kilosIngresados, loteCodigo: codigos(p.procesoLotes, p.Lote),
+        };
+    });
+    const porTipoProceso = agrupar(humedos, p => p.etapa).map(([tipo, detalles]) => ({
+        tipo, kilos: sumar(detalles, p => p.kilosIngresados), cantidad: detalles.length, detalles,
     }));
 
-    // 3. Desglose por Perfil de Secado
-    const porPerfilSecadoMap = new Map<
-        string,
-        {
-            perfil: string;
-            kilosIngresados: number;
-            kilosResultantes: number;
-            merma: number;
-            cantidad: number;
-            detalles: {
-                id: number;
-                fechaInicio: string;
-                fechaFin: string | null;
-                kilosIngresados: number;
-                kilosResultantes: number | null;
-                merma: number | null;
-                observaciones: string | null;
-                loteCodigo: string | null;
-            }[];
-        }
-    >();
-
-    for (const s of secados) {
-        const perfil = s.perfilProceso || "Sin perfil asignado";
-        const cur = porPerfilSecadoMap.get(perfil) || { perfil, kilosIngresados: 0, kilosResultantes: 0, merma: 0, cantidad: 0, detalles: [] };
-        cur.kilosIngresados += s.kilosIngresados;
-        cur.kilosResultantes += s.kilosResultantes ?? 0;
-        cur.merma += s.merma ?? 0;
-        cur.cantidad += 1;
-        cur.detalles.push({
-            id: s.id,
-            fechaInicio: s.fechaInicio.toISOString(),
-            fechaFin: s.fechaFin ? s.fechaFin.toISOString() : null,
-            kilosIngresados: s.kilosIngresados,
-            kilosResultantes: s.kilosResultantes,
-            merma: s.merma,
-            observaciones: s.observaciones ?? null,
-            loteCodigo: s.lote?.codigo ?? null,
-        });
-        porPerfilSecadoMap.set(perfil, cur);
-    }
-
-    const porPerfilSecado = Array.from(porPerfilSecadoMap.values()).map((item) => ({
-        ...item,
-        porcentajeMerma: item.kilosIngresados > 0 ? Number(((item.merma / item.kilosIngresados) * 100).toFixed(2)) : 0,
+    const porPerfilSecado = agrupar(secados, s => s.perfilProceso || "Sin perfil").map(([perfil, filas]) => ({
+        perfil, cantidad: filas.length, completados: filas.filter(s => s.fechaFin).length,
+        kilosIngresados: sumar(filas, s => s.kilosIngresados),
+        detalles: filas.map(s => ({
+            id: s.id, codigo: s.codigo ?? `SEC-${s.id}`, fechaInicio: s.fechaInicio, fechaFin: s.fechaFin,
+            kilosIngresados: s.kilosIngresados, loteCodigo: codigos(s.secadoLotes, s.lote),
+        })),
     }));
 
-    // 4. Desglose por Calidad en Trilla
-    const porCalidadTrillaMap = new Map<
-        string,
-        {
-            calidad: string;
-            kilosEnviados: number;
-            kilosNetos: number;
-            cantidad: number;
-            detalles: {
-                id: string;
-                codigoTrilla: string;
-                fechaDespacho: string;
-                fechaIngreso: string | null;
-                calidad: string | null;
-                tipoSaco: string | null;
-                kilosEnviados: number;
-                kilosNetos: number | null;
-                lotes: string[];
-            }[];
-        }
-    >();
+    const almacen = empaques.map(e => ({
+        id: e.id, codigo: e.codigo || `EMP-${e.id}`, fecha: e.fechaInicio, lote: e.lote.codigo,
+        secados: (e.empaqueSecados.length ? e.empaqueSecados.map(v => v.secado) : e.secado ? [e.secado] : [])
+            .map(s => [s.codigo ?? `SEC-${s.id}`, s.perfilProceso].filter(Boolean).join(" · ")),
+        brutos: e.kilosIngresados, tara: Number((e.kilosIngresados - e.kilosResultantes).toFixed(2)),
+        netos: e.kilosResultantes, saldo: e.saldoTrilla,
+    }));
 
-    for (const t of ordenesTrilla) {
-        const calidad = t.calidad || "No especificada";
-        const cur = porCalidadTrillaMap.get(calidad) || { calidad, kilosEnviados: 0, kilosNetos: 0, cantidad: 0, detalles: [] };
-        cur.kilosEnviados += t.kilosEnviados;
-        cur.kilosNetos += t.kilosNetos || 0;
-        cur.cantidad += 1;
-        cur.detalles.push({
-            id: t.id,
-            codigoTrilla: t.codigoTrilla,
-            fechaDespacho: t.fechaDespacho.toISOString(),
-            fechaIngreso: t.fechaIngreso ? t.fechaIngreso.toISOString() : null,
-            calidad: t.calidad ?? null,
-            tipoSaco: t.tipoSaco ?? null,
-            kilosEnviados: t.kilosEnviados,
-            kilosNetos: t.kilosNetos ?? null,
-            lotes: t.lotes.map((l) => l.codigo),
-        });
-        porCalidadTrillaMap.set(calidad, cur);
-    }
-    const porCalidadTrilla = Array.from(porCalidadTrillaMap.values());
+    const trillas = ordenes.map(t => {
+        const estado = t.estadoManual ?? (t.kilosNetos != null ? "TERMINADO" : t.fechaIngreso ? "EN_PROCESO" : "DESPACHADO");
+        const cerrada = estado !== "EN_PROCESO" && t.kilosNetos != null;
+        const m = t.metricasRendimiento;
+        const desglose = Number((m.exportableKg + m.recuperadoKg + m.restoKg + (t.cascarilla ?? 0)).toFixed(2));
+        return {
+            id: t.id, codigoTrilla: t.codigoTrilla, fechaDespacho: t.fechaDespacho, fechaIngreso: t.fechaIngreso,
+            calidad: t.calidad || "Sin especificar", estado, cerrada,
+            guiaSalida: t.guiaSalida ?? t.numeroGuia, guiaPlanta: t.numeroGuiaHayland,
+            kilosEnviados: t.kilosEnviados, kilosNetos: t.kilosNetos,
+            cascarilla: t.cascarilla, desglose, exportables: m.exportableKg,
+            recuperado: m.recuperadoKg, otros: m.restoKg,
+            rendimientoCerezaVerde: cerrada ? t.rendimientoCerezaVerde : null,
+            kilosCereza: t.kilosCereza,
+            lotes: t.lotes.map((l: { codigo: string }) => l.codigo),
+            almacenes: t.almacenes.map((a: { empaque: { codigo: string | null }; empaqueId: number; kilosNetos: number }) =>
+                `${a.empaque.codigo ?? "EMP-" + a.empaqueId} · ${a.kilosNetos} kg`),
+        };
+    });
+    const porCalidadTrilla = agrupar(trillas, t => t.calidad).map(([calidad, detalles]) => ({
+        calidad, cantidad: detalles.length, detalles,
+        kilosEnviados: sumar(detalles, t => t.kilosEnviados),
+        kilosNetos: sumar(detalles, t => t.cerrada ? t.kilosNetos : 0),
+    }));
 
-    return {
-        ok: true,
-        data: {
-            resumen: {
-                totalIngresadoProcesos,
-                totalProcesos: procesos.length,
-                duracionPromedioHoras: Number(duracionPromedioHoras.toFixed(1)),
-                totalIngresadoSecado,
-                totalResultanteSecado,
-                totalMermaSecado,
-                porcMermaSecadoPromedio: Number(porcMermaSecadoPromedio.toFixed(2)),
-                totalKilosEnviadosTrilla,
-                totalKilosNetosTrilla,
-                totalOrdenesTrilla: ordenesTrilla.length,
-                totalKilosVendidos,
-                totalIngresosVentas,
-                totalVentas: ventas.length,
-            },
-            porTipoProceso,
-            porPerfilSecado,
-            porCalidadTrilla,
-        },
+    const cerradas = trillas.filter(t => t.cerrada);
+    const trazables = cerradas.filter(t => t.rendimientoCerezaVerde != null);
+    const cereza = sumar(trazables, t => t.kilosCereza);
+    const enviadosCierre = sumar(cerradas, t => t.kilosEnviados);
+    const totalKilosNetosTrilla = sumar(cerradas, t => t.kilosNetos);
+    const resumen = {
+        totalIngresadoProcesos: sumar(humedos, p => p.kilosIngresados), totalProcesos: humedos.length,
+        oxidacion: promedio(humedos.map(p => p.oxidacion)), fermentacion: promedio(humedos.map(p => p.fermentacion)),
+        totalIngresadoSecado: sumar(secados, s => s.kilosIngresados),
+        secadosCompletos: secados.filter(s => s.fechaFin).length, totalSecados: secados.length,
+        netoAlmacen: sumar(almacen, e => e.netos), saldoAlmacen: sumar(almacen, e => e.saldo),
+        totalKilosEnviadosTrilla: sumar(trillas, t => t.kilosEnviados), totalKilosNetosTrilla,
+        totalOrdenesTrilla: trillas.length, cerradas: cerradas.length, trazables: trazables.length,
+        rendimientoTrilla: enviadosCierre ? Number((100 * totalKilosNetosTrilla / enviadosCierre).toFixed(2)) : null,
+        rendimientoCerezaVerde: cereza ? Number((100 * sumar(trazables, t => t.kilosNetos) / cereza).toFixed(2)) : null,
+        totalKilosVendidos: sumar(ventas, v => v.kilosVendidos),
+        totalIngresosVentas: sumar(ventas, v => v.kilosVendidos * v.precioVentaKilo), totalVentas: ventas.length,
     };
+    return { ok: true, data: { resumen, porTipoProceso, porPerfilSecado, almacen, porCalidadTrilla } };
 }
-
-

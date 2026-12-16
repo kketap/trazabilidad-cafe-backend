@@ -57,19 +57,37 @@ it("resuelve el código interno con DNI vacío y guarda los lotes físicos del a
     expect(preview.filas[0]).toMatchObject({ trabajadorCodigoInterno: "INT-01", esValida: true });
     expect(preview.resumen).toMatchObject({ filasValidas: 1, totalKilos: 104 });
 
-    const guardarFisicos = jest.fn();
-    const guardarLotesDeProceso = jest.fn();
+    const buscarCosechas = jest.fn().mockResolvedValue([]);
+    const crearCosecha = jest.fn().mockResolvedValue({ id: 2 });
     (prisma.$transaction as jest.Mock).mockImplementation((operacion) => operacion({
-        cosecha: { create: jest.fn().mockResolvedValue({ id: 2 }), findUnique: jest.fn().mockResolvedValue({ id: 2 }) },
-        cosechaTrabajador: { createMany: jest.fn() },
-        cosechaLoteFisico: { createMany: guardarFisicos },
-        cosechaLote: { createMany: guardarLotesDeProceso },
+        cosecha: { findMany: buscarCosechas, create: crearCosecha },
     }));
 
     await expect(confirmarCargaMasivaCosechas(preview.filas)).resolves.toMatchObject({ totalGruposCreados: 1 });
-    expect(guardarFisicos).toHaveBeenCalledWith({
-        data: [{ cosechaId: 2, loteFisicoId: 15 }, { cosechaId: 2, loteFisicoId: 21 }],
-        skipDuplicates: true,
-    });
-    expect(guardarLotesDeProceso).not.toHaveBeenCalled();
+    expect(crearCosecha).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+            lotesFisicos: { createMany: { data: [{ loteFisicoId: 15 }, { loteFisicoId: 21 }] } },
+            CosechaTrabajador: { createMany: { data: [{ trabajadorId: 1, kilosAsignados: 104 }] } },
+        }),
+    }));
+    expect(crearCosecha.mock.calls[0][0].data).not.toHaveProperty("cosechaLotes");
+
+    buscarCosechas.mockResolvedValue([{
+        id: 2,
+        lotesFisicos: [{ loteFisicoId: 15 }, { loteFisicoId: 21 }],
+        cosechaLotes: [],
+        CosechaTrabajador: [{ trabajadorId: 1, kilosAsignados: 104 }],
+    }]);
+    await expect(confirmarCargaMasivaCosechas(preview.filas)).rejects.toThrow("ya está registrada como COS-002");
+    expect(crearCosecha).toHaveBeenCalledTimes(1);
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
+
+    buscarCosechas.mockResolvedValue([{
+        id: 2,
+        lotesFisicos: [{ loteFisicoId: 15 }, { loteFisicoId: 21 }],
+        cosechaLotes: [],
+        CosechaTrabajador: [{ trabajadorId: 99, kilosAsignados: 104 }],
+    }]);
+    await expect(confirmarCargaMasivaCosechas(preview.filas)).resolves.toMatchObject({ totalGruposCreados: 1 });
+    expect(crearCosecha).toHaveBeenCalledTimes(2);
 });

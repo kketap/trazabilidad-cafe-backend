@@ -876,22 +876,30 @@ export async function obtenerResumenCosechas(filtros: ResumenFiltros = {}) {
 export async function obtenerReporteCosechas() {
     const cosechas = await prisma.cosecha.findMany({
         include: {
-            CosechaTrabajador: {
-                include: {
-                    Trabajador: true,
-                },
-            },
-            cosechaLotes: {
-                include: {
-                    lote: true,
-                },
-            },
+            CosechaTrabajador: { include: { Trabajador: true } },
+            cosechaLotes: { include: { lote: true } },
+            lotesFisicos: { include: { loteFisico: { include: { fundo: true } } } },
         },
-        orderBy: {
-            fecha: "asc",
-        },
+        orderBy: [{ fecha: "asc" }, { id: "asc" }],
     });
 
+    const detalle = (c: typeof cosechas[number]) => ({
+        id: c.id,
+        kilosCosechados: c.kilosCosechados,
+        totalHectareas: c.totalHectareas,
+        tipoCosecha: normalizeTipoCosecha(c.tipoCosecha),
+        varietal: c.varietal,
+        lotes: c.lotesFisicos.map(({ loteFisico: l }) => ({
+            id: l.id, codigo: l.codigo, nombre: l.fundo.nombre || l.fundo.codigo, hectareas: l.hectareas,
+        })),
+        aportes: c.cosechaLotes.filter(a => a.kilosUsados > 0)
+            .map(a => ({ codigo: a.lote.codigo, kilos: a.kilosUsados })),
+        trabajadores: c.CosechaTrabajador.map(({ Trabajador: t, kilosAsignados }) => ({
+            id: t.id, codigoInterno: t.codigoInterno, dni: t.dni,
+            nombre: [t.nombres, t.apellidos].filter(Boolean).join(" "), kilosAsignados,
+        })),
+    });
+    const detallesDia = new Map<string, ReturnType<typeof detalle>[]>();
     const porDiaMap = new Map<string, number>();
     const porMesMap = new Map<string, number>();
     const porQuincenaMap = new Map<string, number>();
@@ -923,15 +931,13 @@ export async function obtenerReporteCosechas() {
         const kilos = Number(cosecha.kilosCosechados ?? 0);
         const fecha = new Date(cosecha.fecha);
 
-        const year = fecha.getFullYear();
-        const month = String(fecha.getMonth() + 1).padStart(2, "0");
-        const day = String(fecha.getDate()).padStart(2, "0");
-
-        const fechaKey = `${year}-${month}-${day}`;
-        const mesKey = `${year}-${month}`;
-        const quincenaKey = `${year}-${month}-${fecha.getDate() <= 15 ? "Q1" : "Q2"
-            }`;
-        const tipoCosechaKey = cosecha.tipoCosecha || "plena";
+        const fechaKey = fecha.toISOString().slice(0, 10);
+        const mesKey = fechaKey.slice(0, 7);
+        const quincenaKey = `${mesKey}-${fecha.getUTCDate() <= 15 ? "Q1" : "Q2"}`;
+        const tipoCosechaKey = normalizeTipoCosecha(cosecha.tipoCosecha);
+        const detalles = detallesDia.get(fechaKey) ?? [];
+        detalles.push(detalle(cosecha));
+        detallesDia.set(fechaKey, detalles);
 
         porDiaMap.set(fechaKey, (porDiaMap.get(fechaKey) ?? 0) + kilos);
         porMesMap.set(mesKey, (porMesMap.get(mesKey) ?? 0) + kilos);
@@ -951,9 +957,8 @@ export async function obtenerReporteCosechas() {
         for (const item of trabajadoresCosecha) {
             if (!item.Trabajador) continue;
 
-            const kilosTrabajador =
-                item.kilosAsignados ??
-                kilos / Math.max(trabajadoresCosecha.length, 1);
+            if (item.kilosAsignados == null) continue;
+            const kilosTrabajador = item.kilosAsignados;
 
             const actual = porTrabajadorMap.get(item.trabajadorId) ?? {
                 trabajadorId: item.trabajadorId,
@@ -977,7 +982,8 @@ export async function obtenerReporteCosechas() {
         for (const item of lotesCosecha) {
             if (!item.lote) continue;
 
-            const kilosLote = kilos / Math.max(lotesCosecha.length, 1);
+            const kilosLote = item.kilosUsados;
+            if (kilosLote <= 0) continue;
 
             const actual = porLoteMap.get(item.loteId) ?? {
                 loteId: item.loteId,
@@ -997,6 +1003,8 @@ export async function obtenerReporteCosechas() {
     return {
         porDia: Array.from(porDiaMap.entries()).map(([fecha, kilos]) => ({
             fecha,
+            cantidadRegistros: detallesDia.get(fecha)?.length ?? 0,
+            detalles: detallesDia.get(fecha) ?? [],
             kilos,
         })),
 
@@ -1459,6 +1467,8 @@ export async function previewCargaMasivaCosechas(
     };
 }
 
+export class ErrorCargaCosechaDuplicada extends Error {}
+
 export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[]) {
     if (!filas || filas.length === 0) {
         throw new Error("No se proporcionaron filas para procesar.");
@@ -1589,94 +1599,77 @@ export async function confirmarCargaMasivaCosechas(filas: FilaConfirmacionInput[
         });
     }
 
-    const cosechasCreadas = [];
+    const cosechasCreadas = await prisma.$transaction(async (tx) => {
+        const creadas = [];
 
-    for (const grupo of grupos.values()) {
-        const totalKilos = grupo.filas.reduce((acc, f) => acc + f.kilosRecolectados, 0);
+        for (const grupo of grupos.values()) {
+            const kilosCosechados = Number(grupo.filas.reduce((total, fila) => total + fila.kilosRecolectados, 0).toFixed(2));
+            const totalHectareas = Number(Math.max(0, ...grupo.filas.map((fila) => fila.totalHectareas)).toFixed(2));
+            const varietal = grupo.filas.find((fila) => fila.varietal)?.varietal ?? null;
+            const lotesTexto = [...new Set(grupo.filas.flatMap((fila) => fila.codigosLotes))].join(", ");
+            const loteIds = [...new Set(grupo.filas.flatMap((fila) => fila.loteIds))].sort((a, b) => a - b);
+            const loteFisicoIds = [...new Set(grupo.filas.flatMap((fila) => fila.loteFisicoIds))].sort((a, b) => a - b);
+            const kilosPorTrabajador = new Map<number, number>();
+            for (const fila of grupo.filas) {
+                kilosPorTrabajador.set(fila.trabajadorId, (kilosPorTrabajador.get(fila.trabajadorId) ?? 0) + fila.kilosRecolectados);
+            }
+            const aportes = [...kilosPorTrabajador].sort(([a], [b]) => a - b)
+                .map(([trabajadorId, kilos]) => ({ trabajadorId, kilosAsignados: Number(kilos.toFixed(2)) }));
 
-        const codigosLotesUnicos = Array.from(
-            new Set(grupo.filas.flatMap((f) => f.codigosLotes))
-        );
-        const lotesTexto = codigosLotesUnicos.join(", ");
-
-        const totalHectareas = Math.max(
-            ...grupo.filas.map((f) => f.totalHectareas),
-            0
-        );
-        const varietal = grupo.filas.find((f) => f.varietal)?.varietal || null;
-
-        const cosecha = await prisma.$transaction(async (tx) => {
-            const nuevaCosecha = await tx.cosecha.create({
-                data: {
-                    fecha: grupo.fecha,
-                    kilosCosechados: Number(totalKilos.toFixed(2)),
-                    lotes: lotesTexto,
-                    totalHectareas: Number(totalHectareas.toFixed(2)),
-                    tipoCosecha: grupo.tipoCosecha,
-                    varietal,
+            const coincidencias = await tx.cosecha.findMany({
+                where: { fecha: grupo.fecha, tipoCosecha: grupo.tipoCosecha, kilosCosechados, totalHectareas, varietal },
+                select: {
+                    id: true,
+                    CosechaTrabajador: {
+                        orderBy: { trabajadorId: "asc" },
+                        select: { trabajadorId: true, kilosAsignados: true },
+                    },
+                    // Los aportes posteriores a un lote de proceso no formaban parte del Excel.
+                    cosechaLotes: { where: { kilosUsados: 0 }, orderBy: { loteId: "asc" }, select: { loteId: true } },
+                    lotesFisicos: { orderBy: { loteFisicoId: "asc" }, select: { loteFisicoId: true } },
                 },
             });
-
-            const trabajadorKilosMap = new Map<number, number>();
-            for (const f of grupo.filas) {
-                const actual = trabajadorKilosMap.get(f.trabajadorId) || 0;
-                trabajadorKilosMap.set(f.trabajadorId, actual + f.kilosRecolectados);
-            }
-
-            const registrosTrabajadores = Array.from(trabajadorKilosMap.entries()).map(
-                ([trabajadorId, kilosAsignados]) => ({
-                    cosechaId: nuevaCosecha.id,
-                    trabajadorId,
-                    kilosAsignados: Number(kilosAsignados.toFixed(2)),
-                })
+            const firmaAportes = JSON.stringify(aportes.map(({ trabajadorId, kilosAsignados }) => [trabajadorId, kilosAsignados]));
+            const firmaLotes = JSON.stringify(loteIds);
+            const firmaFisicos = JSON.stringify(loteFisicoIds);
+            const duplicada = coincidencias.find((cosecha) =>
+                JSON.stringify(cosecha.CosechaTrabajador.map(({ trabajadorId, kilosAsignados }) => [trabajadorId, kilosAsignados])) === firmaAportes &&
+                JSON.stringify(cosecha.cosechaLotes.map(({ loteId }) => loteId)) === firmaLotes &&
+                JSON.stringify(cosecha.lotesFisicos.map(({ loteFisicoId }) => loteFisicoId)) === firmaFisicos
             );
-
-            if (registrosTrabajadores.length > 0) {
-                await tx.cosechaTrabajador.createMany({
-                    data: registrosTrabajadores,
-                });
+            if (duplicada) {
+                throw new ErrorCargaCosechaDuplicada(
+                    `La cosecha del ${grupo.fechaKey} (${grupo.tipoCosecha}) ya está registrada como COS-${String(duplicada.id).padStart(3, "0")}. No se guardaron filas de esta carga.`
+                );
             }
 
-            const loteIdsUnicos = Array.from(
-                new Set(grupo.filas.flatMap((f) => f.loteIds))
-            );
-
-            if (loteIdsUnicos.length > 0) {
-                await tx.cosechaLote.createMany({
-                    data: loteIdsUnicos.map((loteId) => ({
-                        cosechaId: nuevaCosecha.id,
-                        loteId,
-                    })),
-                    skipDuplicates: true,
-                });
-            }
-
-            const loteFisicoIds = [...new Set(grupo.filas.flatMap((fila) => fila.loteFisicoIds))];
-            if (loteFisicoIds.length > 0) {
-                await tx.cosechaLoteFisico.createMany({
-                    data: loteFisicoIds.map((loteFisicoId) => ({ cosechaId: nuevaCosecha.id, loteFisicoId })),
-                    skipDuplicates: true,
-                });
-            }
-
-            return tx.cosecha.findUnique({
-                where: { id: nuevaCosecha.id },
+            const cosecha = await tx.cosecha.create({
+                data: {
+                    fecha: grupo.fecha,
+                    kilosCosechados,
+                    lotes: lotesTexto,
+                    totalHectareas,
+                    tipoCosecha: grupo.tipoCosecha,
+                    varietal,
+                    CosechaTrabajador: { createMany: { data: aportes } },
+                    ...(loteIds.length && {
+                        cosechaLotes: { createMany: { data: loteIds.map((loteId) => ({ loteId })) } },
+                    }),
+                    ...(loteFisicoIds.length && {
+                        lotesFisicos: { createMany: { data: loteFisicoIds.map((loteFisicoId) => ({ loteFisicoId })) } },
+                    }),
+                },
                 include: {
-                    CosechaTrabajador: {
-                        include: {
-                            Trabajador: true,
-                        },
-                    },
+                    CosechaTrabajador: cosechaIncludeDefault.CosechaTrabajador,
                     cosechaLotes: cosechaIncludeDefault.cosechaLotes,
                     lotesFisicos: cosechaIncludeDefault.lotesFisicos,
                 },
             });
-        });
-
-        if (cosecha) {
-            cosechasCreadas.push(cosecha);
+            creadas.push(cosecha);
         }
-    }
+
+        return creadas;
+    }, { isolationLevel: "Serializable" });
 
     return {
         totalFilasProcesadas: filasValidadas.length,

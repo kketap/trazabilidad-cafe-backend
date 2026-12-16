@@ -11,6 +11,7 @@ import {
     procesarCargaMasivaCosechas,
     previewCargaMasivaCosechas,
     confirmarCargaMasivaCosechas,
+    ErrorCargaCosechaDuplicada,
 } from "./cosechas.service";
 
 function getRangoMesActual() {
@@ -414,11 +415,17 @@ export async function cargarCosechasMasivas(req: Request, res: Response): Promis
         });
     } catch (error: any) {
         console.error("Error en carga masiva de cosechas:", error);
-        res.status(400).json({
+        res.status(estadoErrorCarga(error)).json({
             ok: false,
-            message: error.message || "Error procesando la carga masiva de cosechas",
+            message: error.code === "P2034"
+                ? "Otra carga se confirmó al mismo tiempo. Vuelve a intentar para revisar si estas cosechas ya están registradas."
+                : error.message || "Error procesando la carga masiva de cosechas",
         });
     }
+}
+
+function estadoErrorCarga(error: { code?: string }) {
+    return error instanceof ErrorCargaCosechaDuplicada || error?.code === "P2034" ? 409 : 400;
 }
 
 export async function previewCosechasMasivas(req: Request, res: Response): Promise<void> {
@@ -475,9 +482,11 @@ export async function confirmarCosechasMasivas(req: Request, res: Response): Pro
         });
     } catch (error: any) {
         console.error("Error confirmando carga masiva de cosechas:", error);
-        res.status(400).json({
+        res.status(estadoErrorCarga(error)).json({
             ok: false,
-            message: error.message || "Error al confirmar la carga de cosechas",
+            message: error.code === "P2034"
+                ? "Otra carga se confirmó al mismo tiempo. Vuelve a intentar para revisar si estas cosechas ya están registradas."
+                : error.message || "Error al confirmar la carga de cosechas",
         });
     }
 }

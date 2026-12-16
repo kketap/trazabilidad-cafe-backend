@@ -30,7 +30,6 @@ export type CrearOrdenTrillaDTO = {
 };
 
 export type ActualizarOrdenTrillaDTO = {
-  guiaIngreso?: string;
   numeroGuiaHayland?: string | null;
   estadoManual?: "EN_PROCESO" | "TERMINADO" | "DESPACHADO";
   exportable2?: number | null;

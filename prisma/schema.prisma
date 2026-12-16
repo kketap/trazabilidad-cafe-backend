@@ -262,6 +262,7 @@ model Empaque {
   perfilSensorial  String?
   puntajeSca       Float?
   cantidadEmpaques Int?
+  pesoUnitarioGramos Float?
   rendimiento      Float?
   secadoId         Int?
   tipoEmpaque      String?

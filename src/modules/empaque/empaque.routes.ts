@@ -1,6 +1,7 @@
 // src/modules/empaque/empaque.routes.ts
 import { Router } from "express";
 import {
+    getCodigoSugerido,
     getEmpaques,
     getEmpaqueById,
     createEmpaque,
@@ -11,6 +12,7 @@ import {
 const router = Router();
 
 router.get("/", getEmpaques);
+router.get("/codigo-sugerido", getCodigoSugerido);
 router.get("/:id", getEmpaqueById);
 router.post("/", createEmpaque);
 router.put("/:id", updateEmpaque);

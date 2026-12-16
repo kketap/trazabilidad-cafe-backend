@@ -107,6 +107,13 @@ export async function createOrdenTrillaController(req: Request, res: Response) {
       res.status(error.estado).json({ ok: false, message: error.message });
       return;
     }
+    if (error.code === "P2028") {
+      res.status(503).json({
+        ok: false, code: "TRILLA_TRANSACCION_CERRADA",
+        message: "No se pudo confirmar el envío a Trilla. Revisa el listado antes de volver a intentarlo.",
+      });
+      return;
+    }
     if (error.code === "P2034") {
       res.status(409).json({
         ok: false,
@@ -141,7 +148,6 @@ export async function updateOrdenTrillaController(req: Request, res: Response) {
       kilosNetos,
       estadoManual,
       numeroGuiaHayland,
-      guiaIngreso,
       exportable2,
       exportable3,
       exportable4,
@@ -160,7 +166,6 @@ export async function updateOrdenTrillaController(req: Request, res: Response) {
     const orden = await actualizarOrdenTrilla(id, {
       estadoManual,
       numeroGuiaHayland,
-      guiaIngreso,
       exportable2,
       exportable3,
       exportable4,

@@ -14,6 +14,7 @@ export type EmpaqueInput = {
     kilosResultantes: number;
     tipoEmpaque?: string | null;
     cantidadEmpaques?: number | null;
+    pesoUnitarioGramos?: number | null;
     rendimiento?: number | null;
     observaciones?: string | null;
     humedad?: number | null;
@@ -27,12 +28,12 @@ export type EmpaqueInput = {
 
 const empaqueIncludeDefault = {
     lote: true,
-    secado: { include: { secadoLotes: { include: { lote: true } } } },
+    secado: { include: { lote: true, secadoLotes: { include: { lote: true } } } },
     ordenesTrilla: { select: { kilosEnviados: true } },
     enviosTrilla: { select: { kilosNetos: true } },
     empaqueSecados: {
         include: {
-            secado: { include: { secadoLotes: { include: { lote: true } } } },
+            secado: { include: { lote: true, secadoLotes: { include: { lote: true } } } },
         },
     },
 };
@@ -40,7 +41,7 @@ const empaqueIncludeDefault = {
 /**
  * Genera el siguiente código de empaque: EMP-001, EMP-002...
  */
-async function generarCodigoEmpaque(): Promise<string> {
+export async function generarCodigoEmpaque(): Promise<string> {
     const empaquesExistentes = await prisma.empaque.findMany({
         where: {
             codigo: { startsWith: "EMP-" },
@@ -122,6 +123,12 @@ async function validarSecados(
     if (otroIngreso) throw new Error("Uno o más secados ya están registrados en Almacén Pergamino");
 }
 
+function validarActividadAgua(valor?: number | null) {
+    if (valor != null && (!Number.isFinite(valor) || valor < 0 || valor > 1)) {
+        throw new Error("La actividad de agua debe estar entre 0 y 1. Ejemplo: 0,650.");
+    }
+}
+
 function validarPesos(kilosBrutos: number, kilosNetos: number) {
     if (!Number.isFinite(kilosBrutos) || !Number.isFinite(kilosNetos) ||
         kilosBrutos <= 0 || kilosNetos <= 0 || kilosNetos > kilosBrutos) {
@@ -129,7 +136,35 @@ function validarPesos(kilosBrutos: number, kilosNetos: number) {
     }
 }
 
+type PesosEmpaque = Pick<EmpaqueInput, "kilosIngresados" | "kilosResultantes" | "cantidadEmpaques" | "tipoEmpaque" | "pesoUnitarioGramos">;
+
+function calcularPesos(data: Partial<PesosEmpaque>, anterior?: PesosEmpaque) {
+    const kilosIngresados = Number(data.kilosIngresados ?? anterior?.kilosIngresados);
+    const cantidad = data.cantidadEmpaques === undefined ? anterior?.cantidadEmpaques : data.cantidadEmpaques;
+    const tipo = data.tipoEmpaque === undefined ? anterior?.tipoEmpaque : data.tipoEmpaque;
+    const pesoUnitarioGramos = data.pesoUnitarioGramos === undefined
+        ? anterior?.pesoUnitarioGramos ?? null : data.pesoUnitarioGramos;
+    let kilosResultantes = Number(data.kilosResultantes ?? anterior?.kilosResultantes);
+    if (pesoUnitarioGramos != null) {
+        if (!Number.isFinite(pesoUnitarioGramos) || pesoUnitarioGramos < 0 ||
+            !Number.isSafeInteger(pesoUnitarioGramos * 10)) {
+            throw new Error("Ingresa un peso por empaque en gramos, desde cero y con un decimal como máximo.");
+        }
+        if (!tipo?.trim() || !cantidad || !Number.isSafeInteger(cantidad) || cantidad < 1) {
+            throw new Error("Selecciona el tipo de empaque e indica una cantidad entera de sacos mayor a cero.");
+        }
+        // Calculamos en centésimas de kilo para redondear la tara una sola vez.
+        const tara = Math.round(cantidad * (pesoUnitarioGramos * 10) / 100);
+        kilosResultantes = (Math.round(kilosIngresados * 100) - tara) / 100;
+        if (kilosResultantes <= 0) throw new Error("El peso bruto debe superar la tara de los sacos.");
+    }
+    validarPesos(kilosIngresados, kilosResultantes);
+    const merma = Number((kilosIngresados - kilosResultantes).toFixed(2));
+    return { kilosIngresados, kilosResultantes, pesoUnitarioGramos, merma };
+}
+
 export async function crearEmpaque(data: EmpaqueInput) {
+    validarActividadAgua(data.actividadAgua);
     const secadoIds =
         Array.isArray(data.secadoIds) && data.secadoIds.length > 0
             ? data.secadoIds.map(Number)
@@ -150,10 +185,7 @@ export async function crearEmpaque(data: EmpaqueInput) {
 
         if (!lote.activo || !secadoIds.length) throw new Error("Seleccione un lote activo y al menos un secado terminado");
         await validarSecados(tx, secadoIds, lote.id, data.perfilSecado);
-        const kilosIngresados = Number(data.kilosIngresados);
-        const kilosResultantes = Number(data.kilosResultantes);
-        validarPesos(kilosIngresados, kilosResultantes);
-        const merma = kilosIngresados - kilosResultantes;
+        const pesos = calcularPesos(data);
         const codigo = data.codigo?.trim() || (await generarCodigoEmpaque());
 
         const empaque = await tx.empaque.create({
@@ -163,9 +195,7 @@ export async function crearEmpaque(data: EmpaqueInput) {
                 secadoId: primarySecadoId,
                 fechaInicio: new Date(data.fechaInicio),
                 fechaFin: data.fechaFin ? new Date(data.fechaFin) : null,
-                kilosIngresados,
-                kilosResultantes,
-                merma,
+                ...pesos,
                 tipoEmpaque: data.tipoEmpaque?.trim() ?? null,
                 cantidadEmpaques: data.cantidadEmpaques != null ? Number(data.cantidadEmpaques) : null,
                 rendimiento: data.rendimiento != null ? Number(data.rendimiento) : null,
@@ -193,6 +223,7 @@ export async function crearEmpaque(data: EmpaqueInput) {
 }
 
 export async function actualizarEmpaque(id: number, data: Partial<EmpaqueInput>) {
+    validarActividadAgua(data.actividadAgua);
     return prisma.$transaction(async (tx) => {
         const empaqueExistente = await tx.empaque.findUnique({
             where: { id },
@@ -211,23 +242,18 @@ export async function actualizarEmpaque(id: number, data: Partial<EmpaqueInput>)
         const cambiaSecados = secadoIds.length !== anteriores.length ||
             secadoIds.some((secadoId) => !anteriores.includes(secadoId));
         const loteId = data.loteId ?? empaqueExistente.loteId;
-        const kilosIngresados = Number(data.kilosIngresados ?? empaqueExistente.kilosIngresados);
-        const kilosResultantes = Number(data.kilosResultantes ?? empaqueExistente.kilosResultantes);
-        if (data.kilosIngresados !== undefined || data.kilosResultantes !== undefined) {
-            validarPesos(kilosIngresados, kilosResultantes);
-        }
+        const pesos = calcularPesos(data, empaqueExistente);
         const ordenes = await tx.ordenTrilla.count({
             where: { OR: [{ empaqueId: id }, { almacenes: { some: { empaqueId: id } } }] },
         });
         if (ordenes && (cambiaSecados || loteId !== empaqueExistente.loteId ||
-            kilosResultantes !== empaqueExistente.kilosResultantes)) {
+            pesos.kilosResultantes !== empaqueExistente.kilosResultantes)) {
             throw new Error("Este registro ya tiene envíos a Trilla. Sus orígenes y kilos netos están comprometidos.");
         }
         if (cambiaSecados || loteId !== empaqueExistente.loteId) {
             if (!secadoIds.length) throw new Error("Seleccione al menos un secado terminado");
             await validarSecados(tx, secadoIds, loteId, data.perfilSecado, id);
         }
-        const merma = kilosIngresados - kilosResultantes;
 
         if (cambiaSecados) {
             await tx.empaqueSecado.deleteMany({
@@ -253,9 +279,7 @@ export async function actualizarEmpaque(id: number, data: Partial<EmpaqueInput>)
                     ? { connect: { id: secadoIds[0] } } : { disconnect: true } }),
                 fechaInicio: data.fechaInicio ? new Date(data.fechaInicio) : undefined,
                 fechaFin: data.fechaFin !== undefined ? (data.fechaFin ? new Date(data.fechaFin) : null) : undefined,
-                kilosIngresados,
-                kilosResultantes,
-                merma,
+                ...pesos,
                 ...(data.tipoEmpaque !== undefined && { tipoEmpaque: data.tipoEmpaque?.trim() ?? null }),
                 ...(data.cantidadEmpaques !== undefined && { cantidadEmpaques: data.cantidadEmpaques != null ? Number(data.cantidadEmpaques) : null }),
                 ...(data.rendimiento !== undefined && { rendimiento: data.rendimiento != null ? Number(data.rendimiento) : null }),

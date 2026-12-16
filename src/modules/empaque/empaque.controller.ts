@@ -1,12 +1,21 @@
 // src/modules/empaque/empaque.controller.ts
 import type { Request, Response } from "express";
 import {
+    generarCodigoEmpaque,
     crearEmpaque,
     listarEmpaques,
     obtenerEmpaquePorId,
     actualizarEmpaque,
     eliminarEmpaque,
 } from "./empaque.service";
+
+export async function getCodigoSugerido(_req: Request, res: Response) {
+    try {
+        res.set("Cache-Control", "no-store").json({ ok: true, data: await generarCodigoEmpaque() });
+    } catch {
+        res.status(500).json({ ok: false, message: "No se pudo sugerir el código de empaque." });
+    }
+}
 
 export async function getEmpaques(_req: Request, res: Response) {
     try {
@@ -54,6 +63,10 @@ export async function createEmpaque(req: Request, res: Response) {
         const empaque = await crearEmpaque(req.body);
         res.status(201).json({ ok: true, data: empaque });
     } catch (error: any) {
+        if (error.code === "P2002") {
+            res.status(409).json({ ok: false, message: "El código de empaque ya está en uso. Elige otro o deja el campo vacío para generar uno nuevo." });
+            return;
+        }
         console.error("Error creando proceso de empaque:", error);
         res.status(400).json({ ok: false, message: error.message || "Error creando proceso de empaque" });
     }

@@ -15,6 +15,11 @@ function parseOptionalNumber(val: any, fieldName: string): number | null | undef
   return num;
 }
 
+const loteConCosechas = { include: { cosechaLotes: { select: { kilosUsados: true } } } };
+const secadoConOrigen = {
+  include: { lote: loteConCosechas, secadoLotes: { include: { lote: loteConCosechas } } },
+};
+
 const ordenTrillaIncludeDefault = {
   lotes: true,
   almacenes: {
@@ -22,8 +27,8 @@ const ordenTrillaIncludeDefault = {
       empaque: {
         include: {
           lote: true,
-          secado: { include: { lote: true, secadoLotes: { include: { lote: true } } } },
-          empaqueSecados: { include: { secado: { include: { lote: true, secadoLotes: { include: { lote: true } } } } } },
+          secado: secadoConOrigen,
+          empaqueSecados: { include: { secado: secadoConOrigen } },
         },
       },
     },
@@ -34,6 +39,28 @@ const ordenTrillaIncludeDefault = {
     },
   },
 };
+
+const camposDesglose = [
+  "exportable", "exportable2", "exportable3", "exportable4", "recuperado", "malla13",
+  "segundaBuena", "segundaMala", "sucioEscojo", "cisco", "descarteMaquina", "cascarilla",
+] as const;
+
+function balanceTrilla(valores: Partial<Record<typeof camposDesglose[number], number | null>>, enviados: number) {
+  const total = camposDesglose.reduce((suma, campo) => {
+    const kg = valores[campo] ?? 0;
+    if (!Number.isFinite(kg) || kg < 0 || Math.abs(Math.round(kg * 100) - kg * 100) > 1e-7) {
+      throw new ErrorEnvioAlmacen("Los kilos del desglose deben ser positivos o cero, con hasta dos decimales.");
+    }
+    return suma + Math.round(kg * 100);
+  }, 0);
+  const pendiente = (Math.round(enviados * 100) - total) / 100;
+  if (pendiente < 0) throw new ErrorEnvioAlmacen(`El desglose supera los ${enviados} kg enviados en ${-pendiente} kg.`);
+  return { pendiente, netos: total ? (total - Math.round((valores.cascarilla ?? 0) * 100)) / 100 : null };
+}
+
+function diaLocal(fecha: Date) {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Lima" }).format(fecha);
+}
 
 export function enriquecerOrdenTrilla(o: any) {
   const baseKilos = Number(o.kilosNetos ?? o.kilosEnviados ?? 0);
@@ -50,26 +77,53 @@ export function enriquecerOrdenTrilla(o: any) {
     Number(o.segundaMala ?? 0) +
     Number(o.sucioEscojo ?? 0) +
     Number(o.cisco ?? 0) +
-    Number(o.descarteMaquina ?? 0) +
-    Number(o.cascarilla ?? 0);
+    Number(o.descarteMaquina ?? 0);
 
   const pctResto = baseKilos > 0 ? Number(((otrosSubproductos / baseKilos) * 100).toFixed(2)) : 0;
 
   const lotesAlmacen = new Map<number, unknown>();
-  for (const { empaque } of o.almacenes ?? []) {
+  let trazable = Boolean(o.almacenes?.length);
+  const secadosContados = new Set<number>();
+  const cereza = new Map<number, number>();
+  for (const { empaque, kilosNetos } of o.almacenes ?? []) {
+    if (kilosNetos !== empaque.kilosResultantes) trazable = false;
     const secados = empaque.empaqueSecados.length
       ? empaque.empaqueSecados.map((vinculo: any) => vinculo.secado)
       : empaque.secado ? [empaque.secado] : [];
-    if (!secados.length) lotesAlmacen.set(empaque.lote.id, empaque.lote);
+    if (!secados.length) {
+      trazable = false;
+      lotesAlmacen.set(empaque.lote.id, empaque.lote);
+    }
     for (const secado of secados) {
-      const lotes = secado.secadoLotes.length
-        ? secado.secadoLotes.map((aporte: any) => aporte.lote) : [secado.lote];
-      for (const lote of lotes) lotesAlmacen.set(lote.id, lote);
+      if (!secado.id || !(secado.kilosIngresados > 0) || secadosContados.has(secado.id)) trazable = false;
+      secadosContados.add(secado.id);
+      const aportes = secado.secadoLotes.length ? secado.secadoLotes
+        : [{ lote: secado.lote, kilosUsados: secado.kilosIngresados }];
+      let totalSecado = 0;
+      for (const { lote, kilosUsados } of aportes) {
+        lotesAlmacen.set(lote.id, lote);
+        // Solo atribuimos la porción de cosecha que llegó a este secado.
+        const cosechado = (lote.cosechaLotes ?? []).reduce(
+          (suma: number, aporte: { kilosUsados: number }) => suma + aporte.kilosUsados, 0,
+        );
+        const acumulado = (cereza.get(lote.id) ?? 0) + kilosUsados;
+        if (!(kilosUsados > 0) || Math.round(cosechado * 100) !== Math.round(lote.kilosIniciales * 100)
+          || Math.round(acumulado * 100) > Math.round(cosechado * 100)) trazable = false;
+        cereza.set(lote.id, acumulado);
+        totalSecado += kilosUsados;
+      }
+      if (Math.round(totalSecado * 100) !== Math.round(secado.kilosIngresados * 100)) trazable = false;
     }
   }
 
+  const kilosCereza = trazable ? Number([...cereza.values()].reduce((a, b) => a + b, 0).toFixed(2)) : null;
+  const completo = Math.round(camposDesglose.reduce((suma, campo) => suma + Number(o[campo] ?? 0), 0) * 100)
+    === Math.round(o.kilosEnviados * 100);
   return {
     ...o,
+    kilosCereza,
+    rendimientoCerezaVerde: kilosCereza && completo && o.kilosNetos != null
+      ? Number((100 * o.kilosNetos / kilosCereza).toFixed(2)) : null,
     ...(lotesAlmacen.size && { lotes: [...lotesAlmacen.values()] }),
     metricasRendimiento: {
       baseKilos,
@@ -107,7 +161,18 @@ export class ErrorEnvioAlmacen extends Error {
   }
 }
 
+function validarDespacho(valor: string | Date = new Date()) {
+  const soloDia = typeof valor === "string" && /^\d{4}-\d{2}-\d{2}$/.test(valor);
+  const fecha = new Date(soloDia ? valor + "T00:00:00-05:00" : valor);
+  if (!Number.isFinite(fecha.getTime()) || (soloDia && diaLocal(fecha) !== valor)) {
+    throw new ErrorEnvioAlmacen("Indica una fecha de despacho válida.");
+  }
+  if (fecha.getTime() > Date.now()) throw new ErrorEnvioAlmacen("El despacho no puede ser futuro.");
+  return fecha;
+}
+
 export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
+  const fechaDespacho = validarDespacho(data.fechaDespacho);
   const envios = data.enviosAlmacen;
   if (envios !== undefined && (!Array.isArray(envios) || !envios.length || envios.some((envio) =>
     !envio || !Number.isSafeInteger(envio.empaqueId) || envio.empaqueId <= 0
@@ -146,10 +211,11 @@ export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
     parseOptionalNumber(data.descarteMaquina, "descarteMaquina") ?? null;
   const cascarilla = parseOptionalNumber(data.cascarilla, "cascarilla") ?? null;
 
+  const desglose = { exportable, recuperado, malla13, segundaBuena, segundaMala, sucioEscojo, cisco, descarteMaquina, cascarilla };
   const tieneDescuentosManuales =
     Array.isArray(data.descuentosPorLote) && data.descuentosPorLote.length > 0;
 
-  return prisma.$transaction(async (tx) => {
+  const creada = await prisma.$transaction(async (tx) => {
     if (empaqueIds !== undefined) {
       const ids = empaqueIds;
       if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length ||
@@ -161,7 +227,8 @@ export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
 
       const registros = await tx.empaque.findMany({
         where: { id: { in: ids } },
-        include: {
+        select: {
+          id: true, codigo: true, kilosResultantes: true,
           ordenesTrilla: { select: { kilosEnviados: true } },
           enviosTrilla: { select: { kilosNetos: true } },
         },
@@ -195,13 +262,13 @@ export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
       const orden = await tx.ordenTrilla.create({
         data: {
           codigoTrilla, guiaSalida, kilosEnviados: total,
-          fechaDespacho: data.fechaDespacho ? new Date(data.fechaDespacho) : new Date(),
+          ...desglose, kilosNetos: balanceTrilla(desglose, total).netos,
+          fechaDespacho,
           estadoManual: "EN_PROCESO",
-          almacenes: { create: almacenes },
+          almacenes: { createMany: { data: almacenes } },
         },
-        include: ordenTrillaIncludeDefault,
       });
-      return enriquecerOrdenTrilla(orden);
+      return orden;
     }
     if (data.empaqueId !== undefined) {
       if (!Number.isSafeInteger(data.empaqueId) || data.empaqueId <= 0) {
@@ -234,18 +301,10 @@ export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
           codigoTrilla,
           numeroGuia,
           kilosEnviados,
-          fechaDespacho: data.fechaDespacho ? new Date(data.fechaDespacho) : new Date(),
+          fechaDespacho,
           sacosEnviados: data.sacosEnviados ?? null,
           estadoManual: "EN_PROCESO",
-          exportable,
-          recuperado,
-          malla13,
-          segundaBuena,
-          segundaMala,
-          sucioEscojo,
-          cisco,
-          descarteMaquina,
-          cascarilla,
+          ...desglose, kilosNetos: balanceTrilla(desglose, kilosEnviados).netos,
           lotes: { connect: ids.map((id) => ({ id })) },
         },
         include: ordenTrillaIncludeDefault,
@@ -287,16 +346,8 @@ export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
         numeroGuia,
         kilosEnviados,
         sacosEnviados: data.sacosEnviados != null ? Number(data.sacosEnviados) : null,
-        fechaDespacho: data.fechaDespacho ? new Date(data.fechaDespacho) : new Date(),
-        exportable,
-        recuperado,
-        malla13,
-        segundaBuena,
-        segundaMala,
-        sucioEscojo,
-        cisco,
-        descarteMaquina,
-        cascarilla,
+        fechaDespacho,
+        ...desglose, kilosNetos: balanceTrilla(desglose, kilosEnviados).netos,
         lotes: {
           connect: loteIds.map((id) => ({ id })),
         },
@@ -377,7 +428,17 @@ export async function crearOrdenTrilla(data: CrearOrdenTrillaDTO) {
     });
 
     return enriquecerOrdenTrilla(ordenCompleta);
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 20_000 });
+
+  if (empaqueIds === undefined) return creada;
+
+  // La orden ya está confirmada. Un fallo al cargar su detalle no debe provocar otro envío.
+  try {
+    return (await obtenerOrdenTrillaPorId(creada.id)) ?? creada;
+  } catch (error) {
+    console.error("No se pudo cargar el detalle de la orden de trilla creada", creada.id, error);
+    return creada;
+  }
 }
 
 export async function actualizarOrdenTrilla(id: string, data: ActualizarOrdenTrillaDTO) {
@@ -395,17 +456,6 @@ export async function actualizarOrdenTrilla(id: string, data: ActualizarOrdenTri
     throw new Error("Los kilos enviados y lotes de una orden vinculada se definen al crearla");
   }
   const updateData: Prisma.OrdenTrillaUpdateInput = {};
-  if (data.guiaIngreso !== undefined) {
-    const guia = typeof data.guiaIngreso === "string" ? data.guiaIngreso.trim() : "";
-    if (!guia) throw new Error("Ingrese la guía de ingreso");
-    updateData.guiaIngreso = guia;
-    updateData.fechaIngreso = ordenExistente.fechaIngreso ?? new Date();
-  }
-  if (ordenExistente._count.almacenes > 0 && data.estadoManual === "TERMINADO" &&
-      !data.guiaIngreso && !ordenExistente.guiaIngreso) {
-    throw new Error("Ingrese la guía de ingreso antes de terminar la orden");
-  }
-
   if (data.estadoManual !== undefined) {
     if (!["EN_PROCESO", "TERMINADO", "DESPACHADO"].includes(data.estadoManual)) {
       throw new Error("Estado de trilla inválido");
@@ -415,10 +465,28 @@ export async function actualizarOrdenTrilla(id: string, data: ActualizarOrdenTri
   if (data.numeroGuiaHayland !== undefined) {
     updateData.numeroGuiaHayland = String(data.numeroGuiaHayland ?? "").trim() || null;
   }
-  for (const campo of ["exportable", "exportable2", "exportable3", "exportable4"] as const) {
-    const kilos = parseOptionalNumber(data[campo], campo);
-    if (kilos != null && kilos < 0) throw new Error("Los kilos exportables no pueden ser negativos");
-    if (kilos !== undefined) updateData[campo] = kilos;
+  const estado = data.estadoManual ?? ordenExistente.estadoManual;
+  const cerrar = estado === "TERMINADO" || estado === "DESPACHADO";
+  const codigo = (data.codigoTrilla ?? ordenExistente.codigoTrilla)?.trim();
+  if (cerrar && (!codigo || /^TEMP-/i.test(codigo))) throw new Error("Ingresa el código definitivo de trilla para finalizar.");
+  if (cerrar && !(updateData.numeroGuiaHayland === undefined ? ordenExistente.numeroGuiaHayland : updateData.numeroGuiaHayland)) {
+    throw new Error("Ingresa la guía de recepción de planta de proceso para finalizar.");
+  }
+  const despacho = data.fechaDespacho === undefined ? ordenExistente.fechaDespacho : validarDespacho(data.fechaDespacho);
+  let recepcion = ordenExistente.fechaIngreso;
+  if (data.fechaIngreso !== undefined) {
+    const dia = data.fechaIngreso instanceof Date ? diaLocal(data.fechaIngreso) : data.fechaIngreso;
+    recepcion = dia === null ? null : new Date(`${dia}T12:00:00.000Z`);
+    if (recepcion && (!Number.isFinite(recepcion.getTime()) || diaLocal(recepcion) !== dia)) {
+      throw new Error("Selecciona una fecha de recepción válida.");
+    }
+    if (!recepcion || !ordenExistente.fechaIngreso || diaLocal(ordenExistente.fechaIngreso) !== dia) {
+      updateData.fechaIngreso = recepcion;
+    }
+  }
+  if (cerrar && !recepcion) throw new Error("Selecciona la fecha de recepción para finalizar.");
+  if (recepcion && (diaLocal(recepcion) < diaLocal(despacho) || diaLocal(recepcion) > diaLocal(new Date()))) {
+    throw new Error("La fecha de recepción debe estar entre el día del despacho y hoy.");
   }
 
   if (data.codigoTrilla !== undefined) {
@@ -428,10 +496,7 @@ export async function actualizarOrdenTrilla(id: string, data: ActualizarOrdenTri
     updateData.numeroGuia = data.numeroGuia ? data.numeroGuia.trim() : null;
   }
   if (data.fechaDespacho !== undefined) {
-    updateData.fechaDespacho = new Date(data.fechaDespacho);
-  }
-  if (data.fechaIngreso !== undefined && !ordenExistente._count.almacenes && data.guiaIngreso === undefined) {
-    updateData.fechaIngreso = data.fechaIngreso ? new Date(data.fechaIngreso) : null;
+    updateData.fechaDespacho = despacho;
   }
   if (data.calidad !== undefined) {
     updateData.calidad = data.calidad ? data.calidad.trim() : null;
@@ -449,42 +514,23 @@ export async function actualizarOrdenTrilla(id: string, data: ActualizarOrdenTri
     }
     updateData.kilosEnviados = kEnviados;
   }
-  const kilosNetos = parseOptionalNumber(data.kilosNetos, "kilosNetos");
-  if (kilosNetos !== undefined) {
-    updateData.kilosNetos = kilosNetos;
-  }
-  const actualizaPesos = data.kilosEnviados !== undefined || kilosNetos !== undefined;
-  if (actualizaPesos) {
-    const enviados = Number(data.kilosEnviados ?? ordenExistente.kilosEnviados);
-    const netosFinales = kilosNetos === undefined ? ordenExistente.kilosNetos : kilosNetos;
-    if (netosFinales != null && netosFinales > enviados) {
-      throw new Error(`Los kilos netos resultantes no pueden superar los ${enviados.toLocaleString("es-CL")} kg enviados.`);
+  const valores = { ...ordenExistente };
+  let cambiaDesglose = false;
+  for (const campo of camposDesglose) {
+    const valor = parseOptionalNumber(data[campo], campo);
+    if (valor !== undefined) {
+      cambiaDesglose ||= valor !== ordenExistente[campo];
+      updateData[campo] = valores[campo] = valor;
     }
   }
-  if (data.recuperado !== undefined) {
-    updateData.recuperado = parseOptionalNumber(data.recuperado, "recuperado");
+  const enviados = Number(data.kilosEnviados ?? ordenExistente.kilosEnviados);
+  const { pendiente, netos } = balanceTrilla(valores, enviados);
+  if (cerrar && pendiente > 0) throw new Error(`Faltan ${pendiente} kg por distribuir para finalizar la orden.`);
+  if (data.kilosNetos !== undefined && data.kilosNetos !== netos) {
+    throw new Error("Los kilos netos se calculan automáticamente a partir del desglose sin cascarilla.");
   }
-  if (data.malla13 !== undefined) {
-    updateData.malla13 = parseOptionalNumber(data.malla13, "malla13");
-  }
-  if (data.segundaBuena !== undefined) {
-    updateData.segundaBuena = parseOptionalNumber(data.segundaBuena, "segundaBuena");
-  }
-  if (data.segundaMala !== undefined) {
-    updateData.segundaMala = parseOptionalNumber(data.segundaMala, "segundaMala");
-  }
-  if (data.sucioEscojo !== undefined) {
-    updateData.sucioEscojo = parseOptionalNumber(data.sucioEscojo, "sucioEscojo");
-  }
-  if (data.cisco !== undefined) {
-    updateData.cisco = parseOptionalNumber(data.cisco, "cisco");
-  }
-  if (data.descarteMaquina !== undefined) {
-    updateData.descarteMaquina = parseOptionalNumber(data.descarteMaquina, "descarteMaquina");
-  }
-  if (data.cascarilla !== undefined) {
-    updateData.cascarilla = parseOptionalNumber(data.cascarilla, "cascarilla");
-  }
+  if (cambiaDesglose || cerrar || data.kilosNetos !== undefined || (netos != null && camposDesglose.some((campo) => data[campo] !== undefined))) updateData.kilosNetos = netos;
+  else if (Number(ordenExistente.kilosNetos) > enviados) throw new Error(`Los kilos netos resultantes no pueden superar los ${enviados} kg enviados.`);
   if (data.loteIds !== undefined) {
     const loteIds = Array.isArray(data.loteIds) ? data.loteIds.map((lId) => Number(lId)) : [];
     updateData.lotes = {
@@ -495,10 +541,7 @@ export async function actualizarOrdenTrilla(id: string, data: ActualizarOrdenTri
   const actualizada = await prisma.ordenTrilla.update({
     where: {
       id,
-      ...(actualizaPesos && {
-        kilosEnviados: ordenExistente.kilosEnviados,
-        kilosNetos: ordenExistente.kilosNetos,
-      }),
+      updatedAt: ordenExistente.updatedAt,
     },
     data: updateData,
     include: ordenTrillaIncludeDefault,
